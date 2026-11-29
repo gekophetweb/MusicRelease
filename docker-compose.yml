@@ -61,7 +61,10 @@ services:
   # Cloudflare Tunnel: publishes the app on your hostname without opening ports.
   # In the Cloudflare dashboard, point the tunnel's public hostname to  http://app:3000
   cloudflared:
-    image: cloudflare/cloudflared:latest # pin a dated tag (e.g. 2026.10.0) for reproducible deploys
+    # Deliberately unpinned: always run the newest cloudflared release.
+    # pull_policy: always makes every `docker compose up` check Docker Hub for a newer image.
+    image: cloudflare/cloudflared:latest
+    pull_policy: always
     restart: unless-stopped
     command: tunnel --no-autoupdate run
     environment:
