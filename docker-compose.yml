@@ -8,18 +8,36 @@ x-app-env: &app-env
   TZ: ${TZ:-Europe/Amsterdam}
 
 services:
+  # Runs before db: refuses to let db start an empty database when the image has moved to a new
+  # PostgreSQL major version and the data is still in the old one. scripts/upgrade-db.sh moves the data.
+  db-check:
+    image: postgres:alpine
+    pull_policy: always
+    entrypoint: ["sh", "/db-check.sh"]
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./scripts/db-check.sh:/db-check.sh:ro
+    network_mode: none
+
   # PostgreSQL in its own container; only reachable on the internal network.
+  # Deliberately unpinned: always the newest PostgreSQL. A new major version needs its data moved,
+  # which scripts/update.sh does through scripts/upgrade-db.sh.
   db:
-    image: postgres:17-alpine
+    image: postgres:alpine
+    pull_policy: always
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-music}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:-music}
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      # PostgreSQL 18+ layout: each major version keeps its data in <major>/docker inside this volume.
+      - pgdata:/var/lib/postgresql
+    depends_on:
+      db-check: { condition: service_completed_successfully }
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-music} -d ${POSTGRES_DB:-music}"]
+      # -h 127.0.0.1: during first start the image runs a temporary socket-only server; wait for the real one.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-music} -d ${POSTGRES_DB:-music}"]
       interval: 10s
       retries: 5
     networks: [internal]

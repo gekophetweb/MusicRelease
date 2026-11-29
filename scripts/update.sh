@@ -56,7 +56,11 @@ git fetch --quiet origin "$UPDATE_BRANCH"
 local_rev=$(git rev-parse HEAD)
 remote_rev=$(git rev-parse "origin/$UPDATE_BRANCH")
 
-if [ "$local_rev" = "$remote_rev" ] && [ "$FORCE" -eq 0 ]; then
+# postgres:alpine is unpinned, so a new PostgreSQL major version can arrive without a new commit.
+db_ok=1
+docker compose run --rm --no-deps -T db-check > /dev/null 2>&1 || db_ok=0
+
+if [ "$local_rev" = "$remote_rev" ] && [ "$FORCE" -eq 0 ] && [ "$db_ok" -eq 1 ]; then
   log "Up to date ($(git rev-parse --short HEAD)). Nothing to do."
   exit 0
 fi
@@ -86,6 +90,9 @@ done)
 if [ -n "$missing" ]; then
   log "WARNING: these settings from .env.example are not in .env:" $missing
 fi
+
+# --- Move the database to a new PostgreSQL major version if there is one ----
+sh "$REPO_DIR/scripts/upgrade-db.sh" || fail "database upgrade failed; app and worker are stopped. Backup: $backup_file"
 
 # --- Rebuild and restart -----------------------------------------------------
 # The image is built before any container is replaced, so a failed build leaves the old version running.
