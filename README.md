@@ -8,7 +8,8 @@ Everything is configured in a web installer on first start. Only three secrets l
 
 | Container | What it does |
 |---|---|
-| `db` | PostgreSQL 17 with its own volume, only reachable on the internal Docker network |
+| `db` | PostgreSQL (always the newest, `postgres:alpine`) with its own volume, only reachable on the internal Docker network |
+| `db-check` | Runs before `db` and stops it from starting an empty database after a new PostgreSQL major version (see [PostgreSQL versions](#postgresql-versions)) |
 | `app` | The website, installer and Spotify/TIDAL sign-in (Next.js). Applies database migrations on start |
 | `worker` | The daily release sync and the weekly email (same image, `node dist/worker.mjs`) |
 | `cloudflared` | Cloudflare Tunnel: publishes `app` on your hostname over HTTPS without opening any port |
@@ -103,7 +104,13 @@ Releases are published on the `main` branch. To update a running install:
    git pull origin main
    ```
 
-3. Rebuild the image and restart the containers:
+3. Move the database if PostgreSQL has a new major version (does nothing otherwise, see [PostgreSQL versions](#postgresql-versions)):
+
+   ```bash
+   ./scripts/upgrade-db.sh
+   ```
+
+   Rebuild the image and restart the containers:
 
    ```bash
    docker compose up -d --build
@@ -133,7 +140,8 @@ If `.env.example` gained new variables in the release, copy them into your `.env
 
 [`scripts/update.sh`](scripts/update.sh) does all of the above in one go and is made to run from cron:
 
-- It does nothing when `origin/main` has no new commit.
+- It does nothing when `origin/main` has no new commit and PostgreSQL has no new major version.
+- It moves the database to a new PostgreSQL major version with `scripts/upgrade-db.sh` when one arrives.
 - Before updating it writes a gzipped database backup to `backups/` and keeps the newest 14.
 - It refuses to run when the checkout has local changes or another update is still running.
 - It warns in the log about settings in `.env.example` that are missing from `.env`.
@@ -158,6 +166,16 @@ A failed build leaves the old version running. If the new version starts but is 
 ```bash
 gunzip -c backups/<file>.sql.gz | docker compose exec -T db psql -U music music
 ```
+
+## PostgreSQL versions
+
+`db` and `cloudflared` are deliberately not pinned: every `docker compose up` pulls the newest image. Minor PostgreSQL updates just work. A new **major** version (for example 17 → 19) cannot read the old data folder, so:
+
+- `db-check` runs before `db`. When the data is still on an older major version it fails with a message, and `db`, `app` and `worker` do not start. You get an error, not an empty site.
+- [`scripts/upgrade-db.sh`](scripts/upgrade-db.sh) moves the data. It stops `app` and `worker`, starts the old cluster with its own PostgreSQL version, dumps it to `backups/music-<date>-pg<old>.sql.gz`, and restores the dump into a new cluster in the same volume. It does nothing when no move is needed. `scripts/update.sh` runs it on every update, so with the cron job this happens on its own.
+- The old cluster stays in the `pgdata` volume, untouched, and the dump stays in `backups/` until it is rotated out. To go back, set the `db` and `db-check` image to the old version (for example `postgres:19-alpine`) and run `docker compose up -d`. To go back to PostgreSQL 17, which stored its data differently, check out a commit from before this change instead. You can also restore the dump. The old data only takes disk space.
+
+The first update after this change moves your data from PostgreSQL 17 (the old pinned version) this way. The update script already running on the server is still the old one, so that first cron run may stop with the `db-check` error. The next run, a day later, moves the data and starts everything. To do it right away instead, run `./scripts/update.sh` by hand after the first failure.
 
 ## Backups
 
