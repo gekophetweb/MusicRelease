@@ -275,7 +275,7 @@ export async function addReply(
   if (byAdmin) {
     await notify("reply mail", () => mailOwner(suggestionId, "Reply to your suggestion", "The admin replied to your suggestion:", parsed.data), schedule);
   } else {
-    const fromName = displayName(reply.author);
+    const fromName = reply.author ? displayName(reply.author) : DELETED_USER;
     await notify(
       "reply mail",
       async () => {
