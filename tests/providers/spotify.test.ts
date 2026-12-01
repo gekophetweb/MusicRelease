@@ -63,6 +63,13 @@ test("maps album fields to NormalizedRelease", async () => {
   expect(new URLSearchParams(calls[0]).get("market")).toBe("from_token");
 });
 
+test("asks for at most 10 albums per page (Spotify rejects a higher limit with 400)", async () => {
+  const calls: string[] = [];
+  server.use(albumsHandler(calls));
+  await spotifyProvider.getArtistReleases("t", "ar1", { maxPages: 1 });
+  for (const c of calls) expect(Number(new URLSearchParams(c).get("limit"))).toBeLessThanOrEqual(10);
+});
+
 test("albums and singles are fetched separately so a long album list cannot hide new singles", async () => {
   const calls: string[] = [];
   server.use(albumsHandler(calls));
