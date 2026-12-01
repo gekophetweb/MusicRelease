@@ -12,6 +12,10 @@ export interface AdminUserRow {
   role: string;
   services: ProviderName[];
   createdAt: Date;
+  /** When the user's most recent finished sync ended; null when they were never synced. */
+  lastSyncAt: Date | null;
+  /** Error text of that sync, if it (partly) failed. */
+  lastSyncError: string | null;
 }
 
 const SERVICES = new Set<string>(["spotify", "tidal"]);
@@ -20,7 +24,15 @@ const SERVICES = new Set<string>(["spotify", "tidal"]);
 export async function listUsers(): Promise<AdminUserRow[]> {
   const users = await prisma.user.findMany({
     orderBy: { createdAt: "asc" },
-    select: { id: true, name: true, email: true, role: true, createdAt: true, accounts: { select: { providerId: true } } },
+    select: { id: true, name: true, email: true, role: true, createdAt: true,
+      accounts: { select: { providerId: true } },
+      syncRuns: {
+        where: { finishedAt: { not: null } },
+        orderBy: { startedAt: "desc" },
+        take: 1,
+        select: { finishedAt: true, error: true },
+      },
+    },
   });
   const rows = users.map((u) => ({
     id: u.id,
@@ -29,6 +41,8 @@ export async function listUsers(): Promise<AdminUserRow[]> {
     role: u.role,
     services: [...new Set(u.accounts.map((a) => a.providerId).filter((p) => SERVICES.has(p)))] as ProviderName[],
     createdAt: u.createdAt,
+    lastSyncAt: u.syncRuns[0]?.finishedAt ?? null,
+    lastSyncError: u.syncRuns[0]?.error ?? null,
   }));
   return [...rows.filter((r) => r.email === null), ...rows.filter((r) => r.email !== null)];
 }

@@ -20,6 +20,20 @@ test("lists placeholder-email users first with their services", async () => {
   expect(rows[1]).toMatchObject({ email: "a@example.com", services: ["spotify"] });
 });
 
+test("lists each user's latest finished sync", async () => {
+  const synced = await createUser({ email: "s@example.com" });
+  const never = await createUser({ email: "n@example.com" });
+  await prisma.syncRun.create({ data: { userId: synced.id, startedAt: new Date("2026-11-01T06:00:00Z"), finishedAt: new Date("2026-11-01T06:01:00Z") } });
+  await prisma.syncRun.create({
+    data: { userId: synced.id, startedAt: new Date("2026-11-02T06:00:00Z"), finishedAt: new Date("2026-11-02T06:02:00Z"), error: "boom" },
+  });
+  // Still running: not counted.
+  await prisma.syncRun.create({ data: { userId: synced.id, startedAt: new Date("2026-11-03T06:00:00Z") } });
+  const rows = await listUsers();
+  expect(rows.find((r) => r.id === synced.id)).toMatchObject({ lastSyncAt: new Date("2026-11-02T06:02:00Z"), lastSyncError: "boom" });
+  expect(rows.find((r) => r.id === never.id)).toMatchObject({ lastSyncAt: null, lastSyncError: null });
+});
+
 test("setUserEmail stores lowercase and unverified", async () => {
   const u = await createUser({ email: placeholder("2") });
   await prisma.user.update({ where: { id: u.id }, data: { emailVerified: true } });

@@ -1,16 +1,18 @@
 import { AdminChrome } from "@/components/admin/AdminChrome";
 import { listUsers, type AdminUserRow } from "@/admin/users";
+import { DEFAULT_SCHEDULE, getSetting } from "@/lib/settings";
 import { requireAdmin } from "@/lib/session";
 import { getSignInMethods } from "@/lib/signin";
 import { DeleteUserButton } from "./DeleteUserButton";
 import { EmailForm } from "./EmailForm";
+import { SyncUserButton } from "./SyncUserButton";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Users · MusicReleases" };
 
 const SERVICE = { spotify: "Spotify", tidal: "TIDAL" } as const;
 
-function UserRow({ u, emailCodes, adminId }: { u: AdminUserRow; emailCodes: boolean; adminId: string }) {
+function UserRow({ u, emailCodes, adminId, timeZone }: { u: AdminUserRow; emailCodes: boolean; adminId: string; timeZone: string }) {
   return (
     <li className="grid gap-3 rounded-lg border border-line bg-surface p-4 sm:grid-cols-[1fr_1.4fr] sm:items-center">
       <div className="min-w-0 space-y-0.5">
@@ -21,7 +23,23 @@ function UserRow({ u, emailCodes, adminId }: { u: AdminUserRow; emailCodes: bool
           {u.services.length ? u.services.map((s) => SERVICE[s]).join(" · ") : "No music service connected"} · joined{" "}
           <time dateTime={u.createdAt.toISOString()}>{u.createdAt.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}</time>
         </p>
-        {u.id !== adminId && <DeleteUserButton userId={u.id} name={u.name} />}
+        <p className={`text-xs ${u.lastSyncError ? "text-danger" : "text-muted"}`} title={u.lastSyncError ?? undefined}>
+          {u.lastSyncAt ? (
+            <>
+              Last synced{" "}
+              <time dateTime={u.lastSyncAt.toISOString()}>
+                {u.lastSyncAt.toLocaleString("en-GB", { timeZone, day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })}
+              </time>
+              {u.lastSyncError && " · with errors"}
+            </>
+          ) : (
+            "Never synced"
+          )}
+        </p>
+        <div className="flex flex-wrap items-start gap-1 pt-1">
+          {u.services.length > 0 && <SyncUserButton userId={u.id} />}
+          {u.id !== adminId && <DeleteUserButton userId={u.id} name={u.name} />}
+        </div>
       </div>
       <EmailForm userId={u.id} email={u.email} name={u.name} emailCodes={emailCodes} />
     </li>
@@ -30,7 +48,8 @@ function UserRow({ u, emailCodes, adminId }: { u: AdminUserRow; emailCodes: bool
 
 export default async function AdminUsersPage() {
   const admin = await requireAdmin();
-  const [users, methods] = await Promise.all([listUsers(), getSignInMethods()]);
+  const [users, methods, schedule] = await Promise.all([listUsers(), getSignInMethods(), getSetting("schedule")]);
+  const timeZone = schedule?.timezone ?? DEFAULT_SCHEDULE.timezone;
   const noEmail = users.filter((u) => u.email === null);
   const rest = users.filter((u) => u.email !== null);
   return (
@@ -56,7 +75,7 @@ export default async function AdminUsersPage() {
             </h2>
             <ul className="space-y-3">
               {noEmail.map((u) => (
-                <UserRow key={u.id} u={u} emailCodes={methods.emailCode} adminId={admin.id} />
+                <UserRow key={u.id} u={u} emailCodes={methods.emailCode} adminId={admin.id} timeZone={timeZone} />
               ))}
             </ul>
           </section>
@@ -67,7 +86,7 @@ export default async function AdminUsersPage() {
           </h2>
           <ul className="space-y-3">
             {rest.map((u) => (
-              <UserRow key={u.id} u={u} emailCodes={methods.emailCode} adminId={admin.id} />
+              <UserRow key={u.id} u={u} emailCodes={methods.emailCode} adminId={admin.id} timeZone={timeZone} />
             ))}
           </ul>
         </section>
