@@ -3,6 +3,8 @@ import type { MusicProvider, NormalizedArtist, NormalizedRelease } from "@/provi
 
 const API = "https://api.spotify.com/v1";
 const PAGE_SIZE = 50;
+/** GET /artists/{id}/albums allows at most 10 per page since Spotify's February 2026 changes; more returns 400. */
+const ALBUMS_PAGE_SIZE = 10;
 
 interface SpotifyImage {
   url: string;
@@ -57,10 +59,10 @@ export const spotifyProvider: MusicProvider = {
 
   async getArtistReleases(token, artistId, opts = {}) {
     // Spotify returns results grouped by type (all albums, then all singles). Fetch each group on its own so
-    // that, with maxPages: 1, an artist with 50+ albums still has their newest singles checked.
+    // that, with maxPages: 1, an artist with many albums still has their newest singles checked.
     const out: NormalizedRelease[] = [];
     for (const group of ["album", "single"] as const) {
-      const params = new URLSearchParams({ include_groups: group, market: "from_token", limit: String(PAGE_SIZE) });
+      const params = new URLSearchParams({ include_groups: group, market: "from_token", limit: String(ALBUMS_PAGE_SIZE) });
       let url: string | null = `${API}/artists/${encodeURIComponent(artistId)}/albums?${params}`;
       let pages = 0;
       while (url && (opts.maxPages === undefined || pages < opts.maxPages)) {
