@@ -2,7 +2,7 @@ import { prisma } from "@/lib/db";
 import { ReconnectRequiredError } from "@/lib/tokens";
 import { ProviderHttpError } from "@/providers/http";
 import type { MusicProvider, NormalizedArtist, NormalizedRelease } from "@/providers/types";
-import { syncAll, syncUser, type SyncDeps } from "@/releases/sync";
+import { SyncInProgressError, syncAll, syncUser, type SyncDeps } from "@/releases/sync";
 import { resetDb } from "../helpers/db";
 import { createAccount, createUser } from "../helpers/factories";
 
@@ -249,4 +249,94 @@ test("a provider 401 mid-sync gets one fresh token before the account is marked"
   expect(res).toEqual({ newReleases: 1 });
   expect(calls.releases).toEqual(["tok-u1-1:A", "tok-u1-2:A"]);
   expect((await prisma.account.findFirstOrThrow({ where: { userId: "u1" } })).needsReconnect).toBe(false);
+});
+
+// ---- rate limits, one sync per user, interrupted runs, first fetch size ----
+
+const artists = (n: number) => Array.from({ length: n }, (_, i) => ({ providerId: `X${i}`, name: `Artist ${i}` }));
+const quota = () => new ProviderHttpError(429, "https://api.spotify.com", '{"error":{"reason":"QUOTA_EXCEEDED"}}');
+
+test("a rate limit stops the rest of the provider's artists and is noted on the run", async () => {
+  await userWithSpotify("u1");
+  const { provider, calls } = fakeProvider({ follows: { "tok-u1": artists(12) }, catalogue: {}, failFor: () => quota() });
+  expect(await syncUser("u1", deps(provider))).toEqual({ newReleases: 0 });
+  // Only the requests already in flight (one per worker) went out.
+  expect(calls.releases.length).toBe(5);
+  const run = await prisma.syncRun.findFirstOrThrow({ where: { userId: "u1" } });
+  expect(run.error).toMatch(/rate limit reached/);
+  expect(run.error).toMatch(/12 artists left for the next sync/);
+  expect(await prisma.artist.count({ where: { lastSyncedAt: null } })).toBe(12);
+});
+
+test("after a rate limit, syncAll skips that provider for the remaining users", async () => {
+  await userWithSpotify("u1");
+  await userWithSpotify("u2");
+  const { provider, calls } = fakeProvider({
+    follows: { "tok-u1": [A], "tok-u2": [B] },
+    catalogue: { B: [rel("rb")] },
+    failFor: (_t, id) => (id === "A" ? quota() : undefined),
+  });
+  expect(await syncAll(deps(provider))).toMatchObject({ users: 2, failures: 0 });
+  expect(calls.releases).toEqual(["tok-u1:A"]);
+  expect(calls.followed).toEqual(["tok-u1"]);
+  const run = await prisma.syncRun.findFirstOrThrow({ where: { userId: "u2" } });
+  expect(run.error).toMatch(/skipped, the rate limit was reached/);
+});
+
+test("a second sync for the same user is refused while one is running", async () => {
+  await userWithSpotify("u1");
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const { provider } = fakeProvider({ follows: { "tok-u1": [A] }, catalogue: { A: [rel("r1")] } });
+  const slow: MusicProvider = { ...provider, getArtistReleases: async (...a) => (await gate, provider.getArtistReleases(...a)) };
+  const first = syncUser("u1", deps(slow));
+  // Wait until the first sync is fetching, so it holds the lock.
+  while ((await prisma.syncRun.count()) === 0) await new Promise((r) => setTimeout(r, 10));
+  await expect(syncUser("u1", deps(slow))).rejects.toBeInstanceOf(SyncInProgressError);
+  // Another user is not blocked.
+  await userWithSpotify("u2");
+  await expect(syncUser("u2", deps(provider))).resolves.toEqual({ newReleases: 0 });
+  release();
+  expect(await first).toEqual({ newReleases: 1 });
+  expect(await syncUser("u1", deps(provider))).toEqual({ newReleases: 0 });
+});
+
+test("syncAll skips a user whose own sync is running without counting a failure", async () => {
+  await userWithSpotify("u1");
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const { provider } = fakeProvider({ follows: { "tok-u1": [A] }, catalogue: {} });
+  const slow: MusicProvider = { ...provider, getArtistReleases: async (...a) => (await gate, provider.getArtistReleases(...a)) };
+  const manual = syncUser("u1", deps(slow));
+  while ((await prisma.syncRun.count()) === 0) await new Promise((r) => setTimeout(r, 10));
+  expect(await syncAll(deps(provider))).toMatchObject({ users: 1, failures: 0 });
+  release();
+  await manual;
+});
+
+test("an unfinished run left by a restart is closed as interrupted on the next sync", async () => {
+  await userWithSpotify("u1");
+  const startedAt = new Date("2026-12-01T15:28:00Z");
+  const stale = await prisma.syncRun.create({ data: { userId: "u1", startedAt } });
+  const { provider } = fakeProvider({ follows: { "tok-u1": [] }, catalogue: {} });
+  await syncUser("u1", deps(provider));
+  const closed = await prisma.syncRun.findUniqueOrThrow({ where: { id: stale.id } });
+  expect(closed.finishedAt).toEqual(startedAt);
+  expect(closed.error).toMatch(/Interrupted/);
+  expect(await prisma.syncRun.count({ where: { finishedAt: null } })).toBe(0);
+});
+
+test("a new artist is fetched with the provider's first-sync page limit, a known one with one page", async () => {
+  await userWithSpotify("u1");
+  const seen: (number | undefined)[] = [];
+  const provider: MusicProvider = {
+    name: "spotify",
+    firstSyncMaxPages: 3,
+    getFollowedArtists: async () => [A],
+    getArtistReleases: async (_t, _id, opts) => (seen.push(opts?.maxPages), []),
+  };
+  await syncUser("u1", deps(provider));
+  await prisma.artist.updateMany({ data: { lastSyncedAt: new Date("2026-01-01") } });
+  await syncUser("u1", deps(provider));
+  expect(seen).toEqual([3, 1]);
 });

@@ -45,6 +45,8 @@ async function getJson<T>(url: string, token: string): Promise<T> {
 
 export const spotifyProvider: MusicProvider = {
   name: "spotify",
+  // Newest first: 3 pages of 10 is a new artist's latest 30 albums and 30 singles, in at most 6 requests.
+  firstSyncMaxPages: 3,
 
   async getFollowedArtists(token) {
     const out: NormalizedArtist[] = [];

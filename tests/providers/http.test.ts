@@ -69,16 +69,29 @@ test("does not retry other 4xx", async () => {
   expect(calls).toBe(1);
 });
 
-test("caps a huge Retry-After at 60 seconds", async () => {
-  vi.useFakeTimers({ toFake: ["setTimeout"] });
+test("gives up at once on a Retry-After over 60 seconds", async () => {
   let calls = 0;
   server.use(
     http.get(URL, () => {
       calls++;
-      return calls === 1 ? new HttpResponse(null, { status: 429, headers: { "Retry-After": "86400" } }) : HttpResponse.json({});
+      return new HttpResponse(null, { status: 429, headers: { "Retry-After": "86400" } });
     }),
   );
-  const p = fetchWithRetry(URL, {});
-  await vi.advanceTimersByTimeAsync(60_000);
-  expect((await p).status).toBe(200);
+  await expect(fetchWithRetry(URL, {})).rejects.toMatchObject({ name: "ProviderHttpError", status: 429 });
+  expect(calls).toBe(1);
+});
+
+test("gives up at once when the quota is used up", async () => {
+  let calls = 0;
+  server.use(
+    http.get(URL, () => {
+      calls++;
+      return HttpResponse.json(
+        { error: { status: 429, message: "Too many requests", reason: "QUOTA_EXCEEDED" } },
+        { status: 429, headers: { "Retry-After": "1" } },
+      );
+    }),
+  );
+  await expect(fetchWithRetry(URL, {})).rejects.toThrow(/QUOTA_EXCEEDED/);
+  expect(calls).toBe(1);
 });
