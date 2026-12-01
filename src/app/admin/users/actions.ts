@@ -5,7 +5,7 @@ import { deleteAccount, setUserEmail } from "@/admin/users";
 import { prisma } from "@/lib/db";
 import { requireAdmin } from "@/lib/session";
 import { ReconnectRequiredError } from "@/lib/tokens";
-import { syncUser } from "@/releases/sync";
+import { SyncInProgressError, syncUser } from "@/releases/sync";
 
 export type EmailState = { ok?: boolean; error?: string };
 
@@ -41,6 +41,7 @@ export async function syncUserNow(_prev: SyncUserState, form: FormData): Promise
     const { newReleases: n } = await syncUser(userId);
     return { message: n === 0 ? "Up to date" : `${n} new release${n === 1 ? "" : "s"}` };
   } catch (err) {
+    if (err instanceof SyncInProgressError) return { error: "A sync for them is already running" };
     if (err instanceof ReconnectRequiredError) {
       return { error: `They need to reconnect ${err.provider === "tidal" ? "TIDAL" : "Spotify"}` };
     }

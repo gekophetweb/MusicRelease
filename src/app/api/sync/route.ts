@@ -1,6 +1,6 @@
 import { getAuth } from "@/lib/auth";
 import { ReconnectRequiredError } from "@/lib/tokens";
-import { syncUser } from "@/releases/sync";
+import { SyncInProgressError, syncUser } from "@/releases/sync";
 
 export const dynamic = "force-dynamic";
 
@@ -11,6 +11,9 @@ export async function POST(req: Request) {
   try {
     return Response.json(await syncUser(session.user.id));
   } catch (err) {
+    if (err instanceof SyncInProgressError) {
+      return Response.json({ error: "A sync is already running. Check back in a few minutes." }, { status: 409 });
+    }
     if (err instanceof ReconnectRequiredError) {
       return Response.json({ error: `Reconnect ${err.provider === "tidal" ? "TIDAL" : "Spotify"} to keep syncing` }, { status: 409 });
     }
