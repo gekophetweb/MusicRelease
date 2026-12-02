@@ -22,6 +22,12 @@ export interface SyncDeps {
 
 /** An artist fetched within this window counts as "synced today" and is shared by every follower. */
 const FRESH_MS = 20 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** An artist with no stored release dated within this window is "quiet" and checked weekly instead of daily. */
+const QUIET_AFTER_MS = 365 * DAY_MS;
+const QUIET_INTERVAL_DAYS = 7;
+/** A quiet artist whose weekday was missed (rate limit, worker down) is checked on the next run after this. */
+const QUIET_OVERDUE_MS = (QUIET_INTERVAL_DAYS + 1) * DAY_MS;
 const ARTIST_CONCURRENCY = 5;
 const SYNC_LOCK_ID = 424242;
 /** First key of the per-user advisory lock; the second is hashtext(userId). */
@@ -50,6 +56,37 @@ async function upsertArtists(provider: ProviderName, artists: NormalizedArtist[]
     );
   }
   return rows;
+}
+
+/** Stable 0..6 slot per artist, so quiet artists are spread over the week instead of all checked on one day. */
+function quietSlot(artistId: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < artistId.length; i++) h = Math.imul(h ^ artistId.charCodeAt(i), 16777619);
+  return (h >>> 0) % QUIET_INTERVAL_DAYS;
+}
+
+/** IDs of the given artists that have a stored release dated after `since`. */
+async function recentlyReleasing(artistIds: string[], since: Date): Promise<Set<string>> {
+  if (!artistIds.length) return new Set();
+  const rows = await prisma.releaseArtist.findMany({
+    where: { artistId: { in: artistIds }, release: { releaseDate: { gte: since } } },
+    distinct: ["artistId"],
+    select: { artistId: true },
+  });
+  return new Set(rows.map((r) => r.artistId));
+}
+
+/**
+ * Synced artists to check in this run. Synced over FRESH_MS ago is due daily if the artist has a release from the
+ * last year; otherwise once a week, on the artist's own weekday, or as soon as that check is overdue.
+ */
+async function dueArtists<T extends { id: string; lastSyncedAt: Date | null }>(artists: T[], now: Date): Promise<T[]> {
+  const stale = artists.filter((a) => a.lastSyncedAt && now.getTime() - a.lastSyncedAt.getTime() > FRESH_MS);
+  const active = await recentlyReleasing(stale.map((a) => a.id), new Date(now.getTime() - QUIET_AFTER_MS));
+  const today = Math.floor(now.getTime() / DAY_MS) % QUIET_INTERVAL_DAYS;
+  return stale.filter(
+    (a) => active.has(a.id) || quietSlot(a.id) === today || now.getTime() - a.lastSyncedAt!.getTime() > QUIET_OVERDUE_MS,
+  );
 }
 
 /** Makes the user's followed-artist links for one provider match `artistIds` exactly. */
@@ -214,7 +251,7 @@ async function syncAccount(
   await replaceFollows(userId, p, artists.map((a) => a.id));
 
   const now = deps.now();
-  const due = artists.filter((a) => a.lastSyncedAt && now.getTime() - a.lastSyncedAt.getTime() > FRESH_MS);
+  const due = await dueArtists(artists, now);
   const never = artists.filter((a) => !a.lastSyncedAt);
   const budget = state.newLeft.get(p) ?? provider.newArtistsPerRun ?? Infinity;
   const taken = never.slice(0, budget);
