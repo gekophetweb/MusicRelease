@@ -77,7 +77,7 @@ test("gives up at once on a Retry-After over 60 seconds", async () => {
       return new HttpResponse(null, { status: 429, headers: { "Retry-After": "86400" } });
     }),
   );
-  await expect(fetchWithRetry(URL, {})).rejects.toMatchObject({ name: "ProviderHttpError", status: 429 });
+  await expect(fetchWithRetry(URL, {})).rejects.toMatchObject({ name: "ProviderHttpError", status: 429, retryAfterS: 86400 });
   expect(calls).toBe(1);
 });
 
@@ -92,6 +92,6 @@ test("gives up at once when the quota is used up", async () => {
       );
     }),
   );
-  await expect(fetchWithRetry(URL, {})).rejects.toThrow(/QUOTA_EXCEEDED/);
+  await expect(fetchWithRetry(URL, {})).rejects.toMatchObject({ status: 429, retryAfterS: 1, message: expect.stringMatching(/QUOTA_EXCEEDED/) });
   expect(calls).toBe(1);
 });

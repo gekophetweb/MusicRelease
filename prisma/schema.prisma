@@ -102,6 +102,14 @@ model SyncRun {
   error       String?
 }
 
+/// A provider that told us to stop (quota used up): no sync calls it before `until`.
+model ProviderBlock {
+  provider  Provider @id
+  until     DateTime
+  reason    String
+  updatedAt DateTime @updatedAt
+}
+
 // ---- Better Auth core tables (better-auth 1.7) ----
 
 model User {
