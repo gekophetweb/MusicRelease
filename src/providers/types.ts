@@ -26,6 +26,11 @@ export interface MusicProvider {
    * library from using up the provider's request quota; later syncs fetch one page.
    */
   firstSyncMaxPages?: number;
+  /**
+   * Most never-synced artists to fetch in one sync (unset: all). A big new library is spread over several
+   * syncs instead of using up the quota at once; artists synced before are always checked.
+   */
+  newArtistsPerRun?: number;
   /** All artists the user follows (every page). */
   getFollowedArtists(token: string): Promise<NormalizedArtist[]>;
   getArtistReleases(token: string, artistProviderId: string, opts?: { maxPages?: number }): Promise<NormalizedRelease[]>;

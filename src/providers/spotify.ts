@@ -47,6 +47,8 @@ export const spotifyProvider: MusicProvider = {
   name: "spotify",
   // Newest first: 3 pages of 10 is a new artist's latest 30 albums and 30 singles, in at most 6 requests.
   firstSyncMaxPages: 3,
+  // Development Mode has an unpublished daily quota: a few hundred requests per sync at most for new artists.
+  newArtistsPerRun: 50,
 
   async getFollowedArtists(token) {
     const out: NormalizedArtist[] = [];

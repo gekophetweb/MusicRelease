@@ -340,3 +340,70 @@ test("a new artist is fetched with the provider's first-sync page limit, a known
   await syncUser("u1", deps(provider));
   expect(seen).toEqual([3, 1]);
 });
+
+// ---- remembered blocks and new artists per run ----
+
+test("a quota error is remembered until Retry-After; syncs before then leave the provider alone", async () => {
+  await userWithSpotify("u1");
+  let now = new Date("2026-12-02T05:00:00Z");
+  let blocked = true;
+  const { provider, calls } = fakeProvider({
+    follows: { "tok-u1": [A] },
+    catalogue: { A: [rel("r1")] },
+    failFor: () => (blocked ? new ProviderHttpError(429, "https://api.spotify.com", "QUOTA_EXCEEDED", 27523) : undefined),
+  });
+  const d = () => deps(provider, { now: () => now });
+  await syncUser("u1", d());
+  const block = await prisma.providerBlock.findUniqueOrThrow({ where: { provider: "spotify" } });
+  expect(block.until).toEqual(new Date(now.getTime() + 27523 * 1000));
+
+  // Still blocked: Spotify is not called at all.
+  now = new Date("2026-12-02T12:00:00Z");
+  blocked = false;
+  const before = calls.followed.length + calls.releases.length;
+  expect(await syncUser("u1", d())).toEqual({ newReleases: 0 });
+  expect(calls.followed.length + calls.releases.length).toBe(before);
+  const run = await prisma.syncRun.findFirstOrThrow({ where: { userId: "u1" }, orderBy: { startedAt: "desc" } });
+  expect(run.error).toMatch(/spotify: paused until 2026-12-02T12:38:43\.000Z/);
+
+  // Past the block: syncing resumes.
+  now = new Date("2026-12-02T13:00:00Z");
+  expect(await syncUser("u1", d())).toEqual({ newReleases: 1 });
+});
+
+test("a quota error on the followed-artists call is remembered too and does not fail the user", async () => {
+  await userWithSpotify("u1");
+  const now = new Date("2026-12-02T05:00:00Z");
+  const { provider } = fakeProvider({ follows: {}, catalogue: {} });
+  const limitedProvider: MusicProvider = {
+    ...provider,
+    getFollowedArtists: async () => {
+      throw new ProviderHttpError(429, "https://api.spotify.com", "QUOTA_EXCEEDED");
+    },
+  };
+  expect(await syncUser("u1", deps(limitedProvider, { now: () => now }))).toEqual({ newReleases: 0 });
+  // No Retry-After: one hour.
+  expect((await prisma.providerBlock.findUniqueOrThrow({ where: { provider: "spotify" } })).until).toEqual(new Date("2026-12-02T06:00:00Z"));
+});
+
+test("only newArtistsPerRun never-synced artists are fetched per run, shared across users; known ones always", async () => {
+  await userWithSpotify("u1");
+  await userWithSpotify("u2");
+  const known = { providerId: "K", name: "Known" };
+  const { provider, calls } = fakeProvider({
+    follows: { "tok-u1": [known, ...artists(3)], "tok-u2": artists(6).slice(3) },
+    catalogue: {},
+  });
+  await prisma.artist.create({ data: { provider: "spotify", providerId: "K", name: "Known", lastSyncedAt: new Date("2026-01-01") } });
+  const capped: MusicProvider = { ...provider, newArtistsPerRun: 2 };
+  await syncAll(deps(capped));
+  expect(calls.releases).toEqual(["tok-u1:K", "tok-u1:X0", "tok-u1:X1"]);
+  const runs = await prisma.syncRun.findMany({ orderBy: { startedAt: "asc" } });
+  expect(runs.map((r) => r.error)).toEqual([
+    "spotify: 1 new artist queued for later syncs (at most 2 per sync)",
+    "spotify: 3 new artists queued for later syncs (at most 2 per sync)",
+  ]);
+  // The next run picks up where this one stopped.
+  await syncAll(deps(capped));
+  expect(calls.releases.slice(3)).toEqual(["tok-u1:X2", "tok-u2:X3"]);
+});

@@ -27,6 +27,8 @@ const SYNC_LOCK_ID = 424242;
 /** First key of the per-user advisory lock; the second is hashtext(userId). */
 const USER_LOCK_NS = 424243;
 const PROVIDERS: ProviderName[] = ["spotify", "tidal"];
+/** How long to leave a provider alone after a quota error that came without a Retry-After. */
+const DEFAULT_BLOCK_S = 60 * 60;
 
 async function pool<T>(items: T[], size: number, fn: (item: T) => Promise<void>): Promise<void> {
   let next = 0;
@@ -130,20 +132,50 @@ const isAuthError = (err: unknown) => err instanceof ProviderHttpError && err.st
 /** fetchWithRetry only lets a 429 through once waiting won't help (quota used up, or a long Retry-After). */
 const isRateLimited = (err: unknown) => err instanceof ProviderHttpError && err.status === 429;
 
-/** Providers that hit their rate limit during this run; shared by every user in a syncAll. */
-type RateLimited = Set<ProviderName>;
+/** State shared by every user in one run (a syncAll, or a single syncUser). */
+interface RunState {
+  /** Providers that hit their rate limit during this run. */
+  limited: Set<ProviderName>;
+  /** Never-synced artists each provider may still fetch in this run (see MusicProvider.newArtistsPerRun). */
+  newLeft: Map<ProviderName, number>;
+}
+
+const newRunState = (): RunState => ({ limited: new Set(), newLeft: new Map() });
+
+/** Remembers that the provider said stop, so no sync calls it before Retry-After has passed. */
+async function recordBlock(p: ProviderName, err: ProviderHttpError, now: Date): Promise<Date> {
+  const until = new Date(now.getTime() + (err.retryAfterS ?? DEFAULT_BLOCK_S) * 1000);
+  const reason = err.message.slice(0, 500);
+  await prisma.providerBlock.upsert({ where: { provider: p }, create: { provider: p, until, reason }, update: { until, reason } });
+  return until;
+}
 
 async function syncAccount(
   userId: string,
   p: ProviderName,
   deps: Required<SyncDeps>,
   warnings: string[],
-  limited: RateLimited,
+  state: RunState,
 ): Promise<number> {
+  const { limited } = state;
   if (limited.has(p)) {
     warnings.push(`${p}: skipped, the rate limit was reached earlier in this sync`);
     return 0;
   }
+  const block = await prisma.providerBlock.findUnique({ where: { provider: p } });
+  if (block && block.until > deps.now()) {
+    warnings.push(`${p}: paused until ${block.until.toISOString()} (rate limit)`);
+    return 0;
+  }
+  /** Stops this provider for the run and remembers the block; logs once. */
+  const hitLimit = async (err: ProviderHttpError, where: string) => {
+    if (limited.has(p)) return;
+    limited.add(p);
+    const until = await recordBlock(p, err, deps.now());
+    const msg = `${p} rate limit reached at ${where}, paused until ${until.toISOString()}: ${err.message}`;
+    warnings.push(msg);
+    console.warn(`[sync] ${msg}`);
+  };
   const provider = deps.providerFor(p);
   let token = await deps.tokenFor(userId, p);
   let refreshed = false;
@@ -165,6 +197,10 @@ async function syncAccount(
   try {
     followed = await provider.getFollowedArtists(token);
   } catch (err) {
+    if (isRateLimited(err)) {
+      await hitLimit(err as ProviderHttpError, "followed artists");
+      return 0;
+    }
     if (!isAuthError(err)) throw err;
     if (!(await refreshToken())) return markReconnect(err);
     try {
@@ -178,7 +214,13 @@ async function syncAccount(
   await replaceFollows(userId, p, artists.map((a) => a.id));
 
   const now = deps.now();
-  const stale = artists.filter((a) => !a.lastSyncedAt || now.getTime() - a.lastSyncedAt.getTime() > FRESH_MS);
+  const due = artists.filter((a) => a.lastSyncedAt && now.getTime() - a.lastSyncedAt.getTime() > FRESH_MS);
+  const never = artists.filter((a) => !a.lastSyncedAt);
+  const budget = state.newLeft.get(p) ?? provider.newArtistsPerRun ?? Infinity;
+  const taken = never.slice(0, budget);
+  state.newLeft.set(p, budget - taken.length);
+  // Known artists first: they cost a request or two each and carry this week's new releases.
+  const stale = [...due, ...taken];
   let created = 0;
   let notTried = 0;
   const authFailed: typeof stale = [];
@@ -195,12 +237,7 @@ async function syncAccount(
       if (isAuthError(err)) authFailed.push(artist);
       else if (isRateLimited(err)) {
         notTried++;
-        if (!limited.has(p)) {
-          limited.add(p);
-          const msg = `${p} rate limit reached at artist ${artist.providerId} (${artist.name}): ${(err as Error).message}`;
-          warnings.push(msg);
-          console.warn(`[sync] ${msg}`);
-        }
+        await hitLimit(err as ProviderHttpError, `artist ${artist.providerId} (${artist.name})`);
       } else {
         const msg = `${p} artist ${artist.providerId} (${artist.name}): ${(err as Error).message}`;
         warnings.push(msg);
@@ -216,6 +253,10 @@ async function syncAccount(
     if (authFailed.length) return markReconnect(new Error("401 from provider after a fresh token"));
   }
   if (notTried) warnings.push(`${p}: ${notTried} artist${notTried === 1 ? "" : "s"} left for the next sync (rate limit)`);
+  const queued = never.length - taken.length;
+  if (queued) {
+    warnings.push(`${p}: ${queued} new artist${queued === 1 ? "" : "s"} queued for later syncs (at most ${provider.newArtistsPerRun} per sync)`);
+  }
   return created;
 }
 
@@ -232,10 +273,10 @@ function withDefaults(deps: SyncDeps = {}): Required<SyncDeps> {
  * SyncInProgressError when a sync for this user is already running (a second "Sync now", or the daily run).
  */
 export async function syncUser(userId: string, deps?: SyncDeps): Promise<{ newReleases: number }> {
-  return syncUserWith(userId, withDefaults(deps), new Set());
+  return syncUserWith(userId, withDefaults(deps), newRunState());
 }
 
-async function syncUserWith(userId: string, d: Required<SyncDeps>, limited: RateLimited): Promise<{ newReleases: number }> {
+async function syncUserWith(userId: string, d: Required<SyncDeps>, state: RunState): Promise<{ newReleases: number }> {
   // Session-level advisory lock on its own connection: released when the sync ends or the process dies.
   const lock = new pg.Client({ connectionString: process.env.DATABASE_URL });
   await lock.connect();
@@ -247,7 +288,7 @@ async function syncUserWith(userId: string, d: Required<SyncDeps>, limited: Rate
       await prisma.$executeRaw`
         UPDATE "SyncRun" SET "finishedAt" = "startedAt", error = 'Interrupted before it finished (the app restarted)'
         WHERE "userId" = ${userId} AND "finishedAt" IS NULL`;
-      return await runSync(userId, d, limited);
+      return await runSync(userId, d, state);
     } finally {
       await lock.query("SELECT pg_advisory_unlock($1, hashtext($2))", [USER_LOCK_NS, userId]);
     }
@@ -256,7 +297,7 @@ async function syncUserWith(userId: string, d: Required<SyncDeps>, limited: Rate
   }
 }
 
-async function runSync(userId: string, d: Required<SyncDeps>, limited: RateLimited): Promise<{ newReleases: number }> {
+async function runSync(userId: string, d: Required<SyncDeps>, state: RunState): Promise<{ newReleases: number }> {
   const run = await prisma.syncRun.create({ data: { userId } });
   const accounts = await prisma.account.findMany({
     where: { userId, providerId: { in: PROVIDERS }, needsReconnect: false },
@@ -267,7 +308,7 @@ async function runSync(userId: string, d: Required<SyncDeps>, limited: RateLimit
   const warnings: string[] = [];
   for (const { providerId } of accounts) {
     try {
-      newReleases += await syncAccount(userId, providerId as ProviderName, d, warnings, limited);
+      newReleases += await syncAccount(userId, providerId as ProviderName, d, warnings, state);
     } catch (err) {
       errors.push(err);
     }
@@ -314,10 +355,10 @@ export async function syncAll(deps?: SyncDeps): Promise<SyncAllResult> {
       let newReleases = 0;
       let failures = 0;
       const d = withDefaults(deps);
-      const limited: RateLimited = new Set();
+      const state = newRunState();
       for (const { userId } of users) {
         try {
-          newReleases += (await syncUserWith(userId, d, limited)).newReleases;
+          newReleases += (await syncUserWith(userId, d, state)).newReleases;
         } catch (err) {
           if (err instanceof SyncInProgressError) {
             console.log(`[sync] user ${userId} is already syncing; skipping`);
