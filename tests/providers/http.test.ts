@@ -95,3 +95,19 @@ test("gives up at once when the quota is used up", async () => {
   await expect(fetchWithRetry(URL, {})).rejects.toMatchObject({ status: 429, retryAfterS: 1, message: expect.stringMatching(/QUOTA_EXCEEDED/) });
   expect(calls).toBe(1);
 });
+
+test("reports every answered attempt, retries included", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout"] });
+  let calls = 0;
+  server.use(
+    http.get(URL, () => {
+      calls++;
+      return calls === 1 ? new HttpResponse(null, { status: 429, headers: { "Retry-After": "1" } }) : HttpResponse.json({});
+    }),
+  );
+  const seen: number[] = [];
+  const p = fetchWithRetry(URL, {}, { onResponse: async (s) => void seen.push(s) });
+  await vi.advanceTimersByTimeAsync(1000);
+  await p;
+  expect(seen).toEqual([429, 200]);
+});

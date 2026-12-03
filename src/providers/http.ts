@@ -28,7 +28,11 @@ function retryAfterHeader(res: Response): number | undefined {
  * A 429 that asks for more than 60 s, or says the quota is used up, throws at once: retrying only burns more
  * quota. Other non-2xx responses throw ProviderHttpError immediately.
  */
-export async function fetchWithRetry(url: string, init: RequestInit, opts: { maxRetries?: number } = {}): Promise<Response> {
+export async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  opts: { maxRetries?: number; onResponse?: (status: number) => Promise<void> } = {},
+): Promise<Response> {
   const maxRetries = opts.maxRetries ?? 3;
   for (let attempt = 0; ; attempt++) {
     let res: Response;
@@ -39,6 +43,8 @@ export async function fetchWithRetry(url: string, init: RequestInit, opts: { max
       await sleep(500 * 2 ** attempt);
       continue;
     }
+    // Every answered attempt counts against the provider's quota, retries included.
+    await opts.onResponse?.(res.status);
     if (res.ok) return res;
     const retryable = res.status === 429 || res.status >= 500;
     if (!retryable || attempt >= maxRetries) {

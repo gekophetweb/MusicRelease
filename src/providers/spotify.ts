@@ -1,4 +1,5 @@
 import { fetchWithRetry } from "@/providers/http";
+import { recordRequest } from "@/providers/usage";
 import type { MusicProvider, NormalizedArtist, NormalizedRelease } from "@/providers/types";
 
 const API = "https://api.spotify.com/v1";
@@ -39,7 +40,11 @@ function pickImage(images: SpotifyImage[] | undefined): string | undefined {
 }
 
 async function getJson<T>(url: string, token: string): Promise<T> {
-  const res = await fetchWithRetry(url, { headers: { authorization: `Bearer ${token}` } });
+  const res = await fetchWithRetry(
+    url,
+    { headers: { authorization: `Bearer ${token}` } },
+    { onResponse: (status) => recordRequest("spotify", status) },
+  );
   return (await res.json()) as T;
 }
 

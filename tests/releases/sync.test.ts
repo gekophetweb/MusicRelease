@@ -407,3 +407,53 @@ test("only newArtistsPerRun never-synced artists are fetched per run, shared acr
   await syncAll(deps(capped));
   expect(calls.releases.slice(3)).toEqual(["tok-u1:X2", "tok-u2:X3"]);
 });
+
+// ---- quiet artists ----
+
+/** A synced artist with one stored release dated `releaseDate` (none when null). */
+async function syncedArtist(providerId: string, lastSyncedAt: Date, releaseDate: string | null) {
+  const artist = await prisma.artist.create({ data: { provider: "spotify", providerId, name: providerId, lastSyncedAt } });
+  if (releaseDate) {
+    await prisma.release.create({
+      data: {
+        provider: "spotify",
+        providerId: `rel-${providerId}`,
+        title: `Release ${providerId}`,
+        type: "album",
+        releaseDate: new Date(releaseDate),
+        datePrecision: "day",
+        url: `https://open.spotify.com/album/rel-${providerId}`,
+        artists: { create: { artistId: artist.id } },
+      },
+    });
+  }
+}
+
+test("an artist with a release from the last year is checked daily, a quiet one once a week", async () => {
+  await userWithSpotify("u1");
+  const active = { providerId: "ACT", name: "ACT" };
+  const old = { providerId: "OLD", name: "OLD" };
+  const none = { providerId: "NONE", name: "NONE" };
+  const { provider, calls } = fakeProvider({ follows: { "tok-u1": [active, old, none] }, catalogue: {} });
+  const start = new Date("2026-12-02T05:00:00Z");
+  await syncedArtist("ACT", start, "2026-03-01");
+  await syncedArtist("OLD", start, "2024-05-01");
+  await syncedArtist("NONE", start, null);
+
+  // Seven daily runs: the active artist every day, each quiet one on exactly one (its own) day.
+  for (let day = 1; day <= 7; day++) {
+    const now = new Date(start.getTime() + day * 24 * 60 * 60 * 1000);
+    await syncUser("u1", deps(provider, { now: () => now }));
+  }
+  const count = (id: string) => calls.releases.filter((c) => c === `tok-u1:${id}`).length;
+  expect([count("ACT"), count("OLD"), count("NONE")]).toEqual([7, 1, 1]);
+});
+
+test("a quiet artist whose weekly check was missed is checked on the next run", async () => {
+  await userWithSpotify("u1");
+  const { provider, calls } = fakeProvider({ follows: { "tok-u1": [{ providerId: "OLD", name: "OLD" }] }, catalogue: {} });
+  const now = new Date("2026-12-02T05:00:00Z");
+  await syncedArtist("OLD", new Date(now.getTime() - 9 * 24 * 60 * 60 * 1000), "2024-05-01");
+  await syncUser("u1", deps(provider, { now: () => now }));
+  expect(calls.releases).toEqual(["tok-u1:OLD"]);
+});
