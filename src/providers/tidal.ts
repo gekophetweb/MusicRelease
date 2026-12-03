@@ -1,4 +1,5 @@
 import { fetchWithRetry } from "@/providers/http";
+import { recordRequest } from "@/providers/usage";
 import type { MusicProvider, NormalizedArtist, NormalizedRelease } from "@/providers/types";
 
 /** TIDAL API v2 (JSON:API) — https://tidal-music.github.io/tidal-api-reference/ */
@@ -25,9 +26,11 @@ interface ArtworkFile {
 
 async function getDoc(path: string, token: string): Promise<Doc> {
   const url = path.startsWith("http") ? path : `${API}${path}`;
-  const res = await fetchWithRetry(url, {
-    headers: { authorization: `Bearer ${token}`, accept: "application/vnd.api+json" },
-  });
+  const res = await fetchWithRetry(
+    url,
+    { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.api+json" } },
+    { onResponse: (status) => recordRequest("tidal", status) },
+  );
   return (await res.json()) as Doc;
 }
 

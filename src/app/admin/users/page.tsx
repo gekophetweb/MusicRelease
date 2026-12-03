@@ -3,6 +3,7 @@ import { listUsers, type AdminUserRow } from "@/admin/users";
 import { DEFAULT_SCHEDULE, getSetting } from "@/lib/settings";
 import { requireAdmin } from "@/lib/session";
 import { getSignInMethods } from "@/lib/signin";
+import { ApiUsage } from "./ApiUsage";
 import { DeleteUserButton } from "./DeleteUserButton";
 import { EmailForm } from "./EmailForm";
 import { SyncUserButton } from "./SyncUserButton";
@@ -90,6 +91,7 @@ export default async function AdminUsersPage() {
             ))}
           </ul>
         </section>
+        <ApiUsage timeZone={timeZone} />
       </main>
     </>
   );

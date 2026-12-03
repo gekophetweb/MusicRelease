@@ -102,6 +102,16 @@ model SyncRun {
   error       String?
 }
 
+/// API requests sent to a provider per UTC day (every attempt, retries included), and how many it refused with 429.
+model ProviderUsage {
+  provider    Provider
+  day         DateTime @db.Date
+  requests    Int      @default(0)
+  rateLimited Int      @default(0)
+
+  @@id([provider, day])
+}
+
 /// A provider that told us to stop (quota used up): no sync calls it before `until`.
 model ProviderBlock {
   provider  Provider @id
