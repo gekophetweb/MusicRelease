@@ -371,6 +371,44 @@ test("a quota error is remembered until Retry-After; syncs before then leave the
   expect(await syncUser("u1", d())).toEqual({ newReleases: 1 });
 });
 
+test("the daily run waits for a pause that ends within minutes instead of skipping the provider for a day", async () => {
+  await userWithSpotify("u1");
+  let now = new Date("2026-12-04T05:00:00Z");
+  await prisma.providerBlock.create({ data: { provider: "spotify", until: new Date("2026-12-04T05:00:12.234Z"), reason: "429" } });
+  const { provider, calls } = fakeProvider({ follows: { "tok-u1": [A] }, catalogue: { A: [rel("r1")] } });
+  const waits: number[] = [];
+  const sleep = async (ms: number) => {
+    waits.push(ms);
+    now = new Date(now.getTime() + ms);
+  };
+  const res = await syncAll(deps(provider, { now: () => now, sleep }));
+  expect(waits).toEqual([12234]);
+  expect(res.newReleases).toBe(1);
+  expect(calls.followed).toEqual(["tok-u1"]);
+});
+
+test("the daily run still skips a pause that ends later than the wait limit", async () => {
+  await userWithSpotify("u1");
+  const now = new Date("2026-12-04T05:00:00Z");
+  await prisma.providerBlock.create({ data: { provider: "spotify", until: new Date("2026-12-04T05:16:00Z"), reason: "429" } });
+  const { provider, calls } = fakeProvider({ follows: { "tok-u1": [A] }, catalogue: { A: [rel("r1")] } });
+  const waits: number[] = [];
+  await syncAll(deps(provider, { now: () => now, sleep: async (ms) => void waits.push(ms) }));
+  expect(waits).toEqual([]);
+  expect(calls.followed).toEqual([]);
+});
+
+test("a sync of one user (Sync now) never waits for a pause", async () => {
+  await userWithSpotify("u1");
+  const now = new Date("2026-12-04T05:00:00Z");
+  await prisma.providerBlock.create({ data: { provider: "spotify", until: new Date("2026-12-04T05:00:12Z"), reason: "429" } });
+  const { provider, calls } = fakeProvider({ follows: { "tok-u1": [A] }, catalogue: { A: [rel("r1")] } });
+  const waits: number[] = [];
+  expect(await syncUser("u1", deps(provider, { now: () => now, sleep: async (ms) => void waits.push(ms) }))).toEqual({ newReleases: 0 });
+  expect(waits).toEqual([]);
+  expect(calls.followed).toEqual([]);
+});
+
 test("a quota error on the followed-artists call is remembered too and does not fail the user", async () => {
   await userWithSpotify("u1");
   const now = new Date("2026-12-02T05:00:00Z");
