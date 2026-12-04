@@ -18,6 +18,7 @@ export interface SyncDeps {
   providerFor?: (p: ProviderName) => MusicProvider;
   tokenFor?: (userId: string, p: ProviderName) => Promise<string>;
   now?: () => Date;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 /** An artist fetched within this window counts as "synced today" and is shared by every follower. */
@@ -35,6 +36,11 @@ const USER_LOCK_NS = 424243;
 const PROVIDERS: ProviderName[] = ["spotify", "tidal"];
 /** How long to leave a provider alone after a quota error that came without a Retry-After. */
 const DEFAULT_BLOCK_S = 60 * 60;
+/**
+ * The daily run waits for a pause that ends within this time instead of skipping the provider. A 24-hour pause
+ * set during one daily run otherwise ends seconds after the next one starts, and the provider loses a whole day.
+ */
+const MAX_BLOCK_WAIT_MS = 15 * 60 * 1000;
 
 async function pool<T>(items: T[], size: number, fn: (item: T) => Promise<void>): Promise<void> {
   let next = 0;
@@ -175,9 +181,11 @@ interface RunState {
   limited: Set<ProviderName>;
   /** Never-synced artists each provider may still fetch in this run (see MusicProvider.newArtistsPerRun). */
   newLeft: Map<ProviderName, number>;
+  /** How long this run may wait for a remembered pause to end: the daily run waits, "Sync now" does not. */
+  maxBlockWaitMs: number;
 }
 
-const newRunState = (): RunState => ({ limited: new Set(), newLeft: new Map() });
+const newRunState = (maxBlockWaitMs = 0): RunState => ({ limited: new Set(), newLeft: new Map(), maxBlockWaitMs });
 
 /** Remembers that the provider said stop, so no sync calls it before Retry-After has passed. */
 async function recordBlock(p: ProviderName, err: ProviderHttpError, now: Date): Promise<Date> {
@@ -200,8 +208,12 @@ async function syncAccount(
     return 0;
   }
   const block = await prisma.providerBlock.findUnique({ where: { provider: p } });
-  if (block && block.until > deps.now()) {
-    warnings.push(`${p}: paused until ${block.until.toISOString()} (rate limit)`);
+  const waitMs = block ? block.until.getTime() - deps.now().getTime() : 0;
+  if (waitMs > 0 && waitMs <= state.maxBlockWaitMs) {
+    console.log(`[sync] ${p} is paused until ${block!.until.toISOString()}; waiting ${Math.ceil(waitMs / 1000)}s`);
+    await deps.sleep(waitMs);
+  } else if (waitMs > 0) {
+    warnings.push(`${p}: paused until ${block!.until.toISOString()} (rate limit)`);
     return 0;
   }
   /** Stops this provider for the run and remembers the block; logs once. */
@@ -302,6 +314,7 @@ function withDefaults(deps: SyncDeps = {}): Required<SyncDeps> {
     providerFor: deps.providerFor ?? getProvider,
     tokenFor: deps.tokenFor ?? getValidAccessToken,
     now: deps.now ?? (() => new Date()),
+    sleep: deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
   };
 }
 
@@ -392,7 +405,7 @@ export async function syncAll(deps?: SyncDeps): Promise<SyncAllResult> {
       let newReleases = 0;
       let failures = 0;
       const d = withDefaults(deps);
-      const state = newRunState();
+      const state = newRunState(MAX_BLOCK_WAIT_MS);
       for (const { userId } of users) {
         try {
           newReleases += (await syncUserWith(userId, d, state)).newReleases;
