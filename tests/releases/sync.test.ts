@@ -446,6 +446,34 @@ test("only newArtistsPerRun never-synced artists are fetched per run, shared acr
   expect(calls.releases.slice(3)).toEqual(["tok-u1:X2", "tok-u2:X3"]);
 });
 
+/** Syncs 10 new artists and returns the most release fetches that were in flight at once. */
+async function peakArtistFetches(extra: Partial<MusicProvider>): Promise<number> {
+  await userWithSpotify("u1");
+  const { provider } = fakeProvider({ follows: { "tok-u1": artists(10) }, catalogue: {} });
+  let inFlight = 0;
+  let peak = 0;
+  const tracked: MusicProvider = {
+    ...provider,
+    ...extra,
+    async getArtistReleases(token, artistId, opts) {
+      peak = Math.max(peak, ++inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight--;
+      return provider.getArtistReleases(token, artistId, opts);
+    },
+  };
+  await syncUser("u1", deps(tracked));
+  return peak;
+}
+
+test("artists are fetched 5 at a time by default", async () => {
+  expect(await peakArtistFetches({})).toBe(5);
+});
+
+test("a provider's artistConcurrency limits the artists fetched at once", async () => {
+  expect(await peakArtistFetches({ artistConcurrency: 2 })).toBe(2);
+});
+
 // ---- quiet artists ----
 
 /** A synced artist with one stored release dated `releaseDate` (none when null). */

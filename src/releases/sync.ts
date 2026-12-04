@@ -29,6 +29,7 @@ const QUIET_AFTER_MS = 365 * DAY_MS;
 const QUIET_INTERVAL_DAYS = 7;
 /** A quiet artist whose weekday was missed (rate limit, worker down) is checked on the next run after this. */
 const QUIET_OVERDUE_MS = (QUIET_INTERVAL_DAYS + 1) * DAY_MS;
+/** Artists fetched at once per provider, unless the provider sets artistConcurrency. */
 const ARTIST_CONCURRENCY = 5;
 const SYNC_LOCK_ID = 424242;
 /** First key of the per-user advisory lock; the second is hashtext(userId). */
@@ -294,11 +295,12 @@ async function syncAccount(
       }
     }
   };
-  await pool(stale, ARTIST_CONCURRENCY, runArtist);
+  const concurrency = provider.artistConcurrency ?? ARTIST_CONCURRENCY;
+  await pool(stale, concurrency, runArtist);
   if (authFailed.length && !limited.has(p)) {
     const retry = authFailed.splice(0);
     if (!(await refreshToken())) return markReconnect(new Error("401 from provider"));
-    await pool(retry, ARTIST_CONCURRENCY, runArtist);
+    await pool(retry, concurrency, runArtist);
     if (authFailed.length) return markReconnect(new Error("401 from provider after a fresh token"));
   }
   if (notTried) warnings.push(`${p}: ${notTried} artist${notTried === 1 ? "" : "s"} left for the next sync (rate limit)`);

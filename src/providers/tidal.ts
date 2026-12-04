@@ -74,6 +74,8 @@ async function countryFor(token: string): Promise<string> {
 
 export const tidalProvider: MusicProvider = {
   name: "tidal",
+  // TIDAL limits short bursts: at 5 artists at once, about 4 in 10 requests came back 429 and had to be retried.
+  artistConcurrency: 2,
 
   async getFollowedArtists(token) {
     const out: NormalizedArtist[] = [];
