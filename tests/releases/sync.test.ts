@@ -155,6 +155,19 @@ test("a temporary error for one artist does not stop the others", async () => {
   expect((await prisma.artist.findFirstOrThrow({ where: { providerId: "A" } })).lastSyncedAt).toBeNull();
 });
 
+test("an artist the provider no longer has (404) is skipped without an error and then checked like a quiet one", async () => {
+  await userWithSpotify("u1");
+  const { provider } = fakeProvider({
+    follows: { "tok-u1": [A, B] },
+    catalogue: { B: [rel("rb")] },
+    failFor: (_t, artistId) => (artistId === "A" ? new ProviderHttpError(404, "https://api.spotify.com") : undefined),
+  });
+  const now = new Date("2026-12-05T05:00:00Z");
+  expect(await syncUser("u1", deps(provider, { now: () => now }))).toEqual({ newReleases: 1 });
+  expect((await prisma.artist.findFirstOrThrow({ where: { providerId: "A" } })).lastSyncedAt).toEqual(now);
+  expect((await prisma.syncRun.findFirstOrThrow({ where: { userId: "u1" } })).error).toBeNull();
+});
+
 test("reconnect error does not stop other users", async () => {
   await userWithSpotify("u1");
   await userWithSpotify("u2");
@@ -444,6 +457,34 @@ test("only newArtistsPerRun never-synced artists are fetched per run, shared acr
   // The next run picks up where this one stopped.
   await syncAll(deps(capped));
   expect(calls.releases.slice(3)).toEqual(["tok-u1:X2", "tok-u2:X3"]);
+});
+
+/** Syncs 10 new artists and returns the most release fetches that were in flight at once. */
+async function peakArtistFetches(extra: Partial<MusicProvider>): Promise<number> {
+  await userWithSpotify("u1");
+  const { provider } = fakeProvider({ follows: { "tok-u1": artists(10) }, catalogue: {} });
+  let inFlight = 0;
+  let peak = 0;
+  const tracked: MusicProvider = {
+    ...provider,
+    ...extra,
+    async getArtistReleases(token, artistId, opts) {
+      peak = Math.max(peak, ++inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight--;
+      return provider.getArtistReleases(token, artistId, opts);
+    },
+  };
+  await syncUser("u1", deps(tracked));
+  return peak;
+}
+
+test("artists are fetched 5 at a time by default", async () => {
+  expect(await peakArtistFetches({})).toBe(5);
+});
+
+test("a provider's artistConcurrency limits the artists fetched at once", async () => {
+  expect(await peakArtistFetches({ artistConcurrency: 2 })).toBe(2);
 });
 
 // ---- quiet artists ----

@@ -29,6 +29,7 @@ const QUIET_AFTER_MS = 365 * DAY_MS;
 const QUIET_INTERVAL_DAYS = 7;
 /** A quiet artist whose weekday was missed (rate limit, worker down) is checked on the next run after this. */
 const QUIET_OVERDUE_MS = (QUIET_INTERVAL_DAYS + 1) * DAY_MS;
+/** Artists fetched at once per provider, unless the provider sets artistConcurrency. */
 const ARTIST_CONCURRENCY = 5;
 const SYNC_LOCK_ID = 424242;
 /** First key of the per-user advisory lock; the second is hashtext(userId). */
@@ -172,6 +173,7 @@ async function syncArtist(
 }
 
 const isAuthError = (err: unknown) => err instanceof ProviderHttpError && err.status === 401;
+const isNotFound = (err: unknown) => err instanceof ProviderHttpError && err.status === 404;
 /** fetchWithRetry only lets a 429 through once waiting won't help (quota used up, or a long Retry-After). */
 const isRateLimited = (err: unknown) => err instanceof ProviderHttpError && err.status === 429;
 
@@ -284,7 +286,12 @@ async function syncAccount(
       created += n;
     } catch (err) {
       if (isAuthError(err)) authFailed.push(artist);
-      else if (isRateLimited(err)) {
+      else if (isNotFound(err)) {
+        // Still followed, but gone from the provider's catalogue (removed, or not available in this country).
+        // Not an error: mark it checked so it gets the quiet weekly check and is picked up again if it returns.
+        console.log(`[sync] ${p} artist ${artist.providerId} (${artist.name}) not found at the provider; checking weekly`);
+        await prisma.artist.update({ where: { id: artist.id }, data: { lastSyncedAt: now } });
+      } else if (isRateLimited(err)) {
         notTried++;
         await hitLimit(err as ProviderHttpError, `artist ${artist.providerId} (${artist.name})`);
       } else {
@@ -294,11 +301,12 @@ async function syncAccount(
       }
     }
   };
-  await pool(stale, ARTIST_CONCURRENCY, runArtist);
+  const concurrency = provider.artistConcurrency ?? ARTIST_CONCURRENCY;
+  await pool(stale, concurrency, runArtist);
   if (authFailed.length && !limited.has(p)) {
     const retry = authFailed.splice(0);
     if (!(await refreshToken())) return markReconnect(new Error("401 from provider"));
-    await pool(retry, ARTIST_CONCURRENCY, runArtist);
+    await pool(retry, concurrency, runArtist);
     if (authFailed.length) return markReconnect(new Error("401 from provider after a fresh token"));
   }
   if (notTried) warnings.push(`${p}: ${notTried} artist${notTried === 1 ? "" : "s"} left for the next sync (rate limit)`);
