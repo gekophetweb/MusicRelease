@@ -155,6 +155,19 @@ test("a temporary error for one artist does not stop the others", async () => {
   expect((await prisma.artist.findFirstOrThrow({ where: { providerId: "A" } })).lastSyncedAt).toBeNull();
 });
 
+test("an artist the provider no longer has (404) is skipped without an error and then checked like a quiet one", async () => {
+  await userWithSpotify("u1");
+  const { provider } = fakeProvider({
+    follows: { "tok-u1": [A, B] },
+    catalogue: { B: [rel("rb")] },
+    failFor: (_t, artistId) => (artistId === "A" ? new ProviderHttpError(404, "https://api.spotify.com") : undefined),
+  });
+  const now = new Date("2026-12-05T05:00:00Z");
+  expect(await syncUser("u1", deps(provider, { now: () => now }))).toEqual({ newReleases: 1 });
+  expect((await prisma.artist.findFirstOrThrow({ where: { providerId: "A" } })).lastSyncedAt).toEqual(now);
+  expect((await prisma.syncRun.findFirstOrThrow({ where: { userId: "u1" } })).error).toBeNull();
+});
+
 test("reconnect error does not stop other users", async () => {
   await userWithSpotify("u1");
   await userWithSpotify("u2");
