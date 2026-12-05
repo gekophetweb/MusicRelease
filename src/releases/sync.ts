@@ -173,6 +173,7 @@ async function syncArtist(
 }
 
 const isAuthError = (err: unknown) => err instanceof ProviderHttpError && err.status === 401;
+const isNotFound = (err: unknown) => err instanceof ProviderHttpError && err.status === 404;
 /** fetchWithRetry only lets a 429 through once waiting won't help (quota used up, or a long Retry-After). */
 const isRateLimited = (err: unknown) => err instanceof ProviderHttpError && err.status === 429;
 
@@ -285,7 +286,12 @@ async function syncAccount(
       created += n;
     } catch (err) {
       if (isAuthError(err)) authFailed.push(artist);
-      else if (isRateLimited(err)) {
+      else if (isNotFound(err)) {
+        // Still followed, but gone from the provider's catalogue (removed, or not available in this country).
+        // Not an error: mark it checked so it gets the quiet weekly check and is picked up again if it returns.
+        console.log(`[sync] ${p} artist ${artist.providerId} (${artist.name}) not found at the provider; checking weekly`);
+        await prisma.artist.update({ where: { id: artist.id }, data: { lastSyncedAt: now } });
+      } else if (isRateLimited(err)) {
         notTried++;
         await hitLimit(err as ProviderHttpError, `artist ${artist.providerId} (${artist.name})`);
       } else {
