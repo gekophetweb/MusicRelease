@@ -1,4 +1,4 @@
-import { fetchWithRetry } from "@/providers/http";
+import { createPacer, fetchWithRetry } from "@/providers/http";
 import { recordRequest } from "@/providers/usage";
 import type { MusicProvider, NormalizedArtist, NormalizedRelease } from "@/providers/types";
 
@@ -24,12 +24,24 @@ interface ArtworkFile {
   meta?: { width?: number };
 }
 
+/**
+ * TIDAL refuses requests that arrive faster than a steady rate, whatever the concurrency: in production about
+ * 1.4 requests a second got through at both 5 and 2 artists at once, and the rest came back 429. One request
+ * per 750 ms (1.33 a second) stays under that, so a sync takes as long as before without the refused retries.
+ */
+const TIDAL_MIN_INTERVAL_MS = 750;
+const pacer = createPacer(TIDAL_MIN_INTERVAL_MS);
+/** For tests: change the spacing between TIDAL requests (0 turns pacing off). */
+export function setTidalPacing(ms: number): void {
+  pacer.setInterval(ms);
+}
+
 async function getDoc(path: string, token: string): Promise<Doc> {
   const url = path.startsWith("http") ? path : `${API}${path}`;
   const res = await fetchWithRetry(
     url,
     { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.api+json" } },
-    { onResponse: (status) => recordRequest("tidal", status) },
+    { onResponse: (status) => recordRequest("tidal", status), beforeAttempt: pacer.wait },
   );
   return (await res.json()) as Doc;
 }
@@ -74,7 +86,7 @@ async function countryFor(token: string): Promise<string> {
 
 export const tidalProvider: MusicProvider = {
   name: "tidal",
-  // TIDAL limits short bursts: at 5 artists at once, about 4 in 10 requests came back 429 and had to be retried.
+  // At 5 artists at once about 4 in 10 requests came back 429; the pacer in getDoc now sets the rate.
   artistConcurrency: 2,
 
   async getFollowedArtists(token) {

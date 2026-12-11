@@ -1,11 +1,14 @@
 import { http, HttpResponse } from "msw";
-import { fetchWithRetry, ProviderHttpError } from "@/providers/http";
+import { createPacer, fetchWithRetry, ProviderHttpError } from "@/providers/http";
 import { setupMsw } from "../helpers/msw";
 
 const server = setupMsw();
 const URL = "https://api.example.test/thing";
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 test("retries after Retry-After on 429 then succeeds", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout"] });
@@ -110,4 +113,55 @@ test("reports every answered attempt, retries included", async () => {
   await vi.advanceTimersByTimeAsync(1000);
   await p;
   expect(seen).toEqual([429, 200]);
+});
+
+test("logs every 429 with the URL and the provider's rate-limit headers", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout"] });
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  let calls = 0;
+  server.use(
+    http.get(URL, () => {
+      calls++;
+      return calls === 1
+        ? new HttpResponse(null, { status: 429, headers: { "Retry-After": "1", "X-RateLimit-Remaining": "0", "X-Other": "x" } })
+        : HttpResponse.json({});
+    }),
+  );
+  const p = fetchWithRetry(URL, {});
+  await vi.advanceTimersByTimeAsync(1000);
+  await p;
+  expect(warn).toHaveBeenCalledTimes(1);
+  expect(warn.mock.calls[0][0]).toBe(`[http] 429 from ${URL} (attempt 1): retry-after=1 x-ratelimit-remaining=0`);
+});
+
+test("waits beforeAttempt before every attempt, retries included", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout"] });
+  let calls = 0;
+  server.use(
+    http.get(URL, () => {
+      calls++;
+      return calls === 1 ? new HttpResponse(null, { status: 503 }) : HttpResponse.json({});
+    }),
+  );
+  let waits = 0;
+  const p = fetchWithRetry(URL, {}, { beforeAttempt: async () => void waits++ });
+  await vi.advanceTimersByTimeAsync(500);
+  await p;
+  expect(waits).toBe(2);
+});
+
+test("a pacer lets the first call through at once and spaces the next ones in order", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+  const pacer = createPacer(750);
+  const done: number[] = [];
+  const start = Date.now();
+  const all = Promise.all([0, 1, 2].map((i) => pacer.wait().then(() => done.push(i) && Date.now() - start)));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(done).toEqual([0]);
+  await vi.advanceTimersByTimeAsync(749);
+  expect(done).toEqual([0]);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(done).toEqual([0, 1]);
+  await vi.advanceTimersByTimeAsync(750);
+  expect(await all).toEqual([0, 750, 1500]);
 });

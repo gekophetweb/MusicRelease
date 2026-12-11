@@ -78,3 +78,7 @@ test("albums and singles are fetched separately so a long album list cannot hide
   expect(groups.sort()).toEqual(["album", "single"]);
   expect(releases.map((r) => r.providerId).sort()).toEqual(["al1", "al2", "al3"]);
 });
+
+test("stays inside the Development Mode quota: one first-sync page, 15 new artists per run, 2 artists at once", () => {
+  expect(spotifyProvider).toMatchObject({ firstSyncMaxPages: 1, newArtistsPerRun: 15, artistConcurrency: 2 });
+});
