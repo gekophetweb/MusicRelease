@@ -50,10 +50,13 @@ async function getJson<T>(url: string, token: string): Promise<T> {
 
 export const spotifyProvider: MusicProvider = {
   name: "spotify",
-  // Newest first: 3 pages of 10 is a new artist's latest 30 albums and 30 singles, in at most 6 requests.
-  firstSyncMaxPages: 3,
-  // Development Mode has an unpublished daily quota: a few hundred requests per sync at most for new artists.
-  newArtistsPerRun: 50,
+  // Newest first: one page of 10 is a new artist's latest 10 albums and 10 singles, in 2 requests.
+  firstSyncMaxPages: 1,
+  // Development Mode allows about 105 requests a day (seen in production, then QUOTA_EXCEEDED for ~24 h):
+  // 15 new artists cost at most 30, leaving the rest for artists synced before.
+  newArtistsPerRun: 15,
+  // Fewer requests in flight when the quota runs out, so fewer of them come back 429.
+  artistConcurrency: 2,
 
   async getFollowedArtists(token) {
     const out: NormalizedArtist[] = [];

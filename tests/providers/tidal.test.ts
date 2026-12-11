@@ -1,7 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { getProvider } from "@/providers";
 import { spotifyProvider } from "@/providers/spotify";
-import { resetTidalCountryCache, tidalProvider } from "@/providers/tidal";
+import { resetTidalCountryCache, setTidalPacing, tidalProvider } from "@/providers/tidal";
 import col1 from "../fixtures/tidal/collection-artists-page1.json";
 import col2 from "../fixtures/tidal/collection-artists-page2.json";
 import alb1 from "../fixtures/tidal/artist-albums.json";
@@ -11,7 +11,10 @@ import { setupMsw } from "../helpers/msw";
 
 const server = setupMsw();
 const API = "https://openapi.tidal.com/v2";
-beforeEach(() => resetTidalCountryCache());
+beforeEach(() => {
+  resetTidalCountryCache();
+  setTidalPacing(0);
+});
 
 function handlers(seen: { url: URL; accept: string | null; auth: string | null }[] = []) {
   const record = (request: Request) =>
@@ -104,4 +107,22 @@ test("falls back to NL when the profile has no country", async () => {
 test("getProvider returns the provider by name", () => {
   expect(getProvider("tidal")).toBe(tidalProvider);
   expect(getProvider("spotify")).toBe(spotifyProvider);
+});
+
+test("spaces TIDAL requests at least the pacing interval apart, also when fetched in parallel", async () => {
+  setTidalPacing(200);
+  const at: number[] = [];
+  server.use(
+    http.get(`${API}/users/me`, () => {
+      at.push(Date.now());
+      return HttpResponse.json(me);
+    }),
+    http.get(`${API}/artists/:id/relationships/albums`, () => {
+      at.push(Date.now());
+      return HttpResponse.json({ data: [] });
+    }),
+  );
+  await Promise.all([tidalProvider.getArtistReleases("tok", "1"), tidalProvider.getArtistReleases("tok", "2")]);
+  expect(at).toHaveLength(4);
+  for (let i = 1; i < at.length; i++) expect(at[i] - at[i - 1]).toBeGreaterThanOrEqual(190);
 });
