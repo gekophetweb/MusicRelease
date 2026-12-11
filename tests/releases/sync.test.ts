@@ -114,17 +114,23 @@ test("artist followed by two users is fetched once per day", async () => {
 test("unfollow by one user keeps the artist for the other; cleanup removes it when nobody follows", async () => {
   await userWithSpotify("u1");
   await userWithSpotify("u2");
+  // Unfollowing everything is only applied once a second sync 12+ hours later sees it too (the drop guard).
+  const t0 = new Date("2026-12-10T05:00:00Z");
+  const at = (h: number) => ({ now: () => new Date(t0.getTime() + h * 3600_000) });
   const both = fakeProvider({ follows: { "tok-u1": [A], "tok-u2": [A] }, catalogue: { A: [rel("r1")] } });
-  await syncAll(deps(both.provider));
+  await syncAll(deps(both.provider, at(0)));
   const u1Left = fakeProvider({ follows: { "tok-u1": [], "tok-u2": [A] }, catalogue: { A: [rel("r1")] } });
-  await syncAll(deps(u1Left.provider));
+  await syncAll(deps(u1Left.provider, at(24)));
+  await syncAll(deps(u1Left.provider, at(48)));
+  expect(await prisma.userArtist.count({ where: { userId: "u1" } })).toBe(0);
   expect(await prisma.artist.count()).toBe(1);
   expect(await prisma.release.count()).toBe(1);
   // cleanup only removes rows older than an hour, so age them first
   await prisma.artist.updateMany({ data: { createdAt: new Date(Date.now() - 2 * 3600_000) } });
   await prisma.release.updateMany({ data: { firstSeenAt: new Date(Date.now() - 2 * 3600_000) } });
   const nobody = fakeProvider({ follows: {}, catalogue: {} });
-  await syncAll(deps(nobody.provider));
+  await syncAll(deps(nobody.provider, at(72)));
+  await syncAll(deps(nobody.provider, at(96)));
   expect(await prisma.artist.count()).toBe(0);
   expect(await prisma.release.count()).toBe(0);
 });
@@ -437,6 +443,58 @@ test("a quota error on the followed-artists call is remembered too and does not 
   expect((await prisma.providerBlock.findUniqueOrThrow({ where: { provider: "spotify" } })).until).toEqual(new Date("2026-12-02T06:00:00Z"));
 });
 
+const many = (n: number, prefix = "M") =>
+  Array.from({ length: n }, (_, i) => ({ providerId: `${prefix}${i}`, name: `Artist ${prefix}${i}` }));
+
+test("an empty followed-artists list does not unfollow a big library; the stored follows are synced instead", async () => {
+  await userWithSpotify("u1");
+  const library = many(20);
+  await syncUser("u1", deps(fakeProvider({ follows: { "tok-u1": library }, catalogue: {} }).provider));
+  await prisma.artist.updateMany({ data: { lastSyncedAt: new Date("2026-01-01T00:00:00Z"), createdAt: new Date(Date.now() - 2 * 3600_000) } });
+
+  const { provider, calls } = fakeProvider({ follows: { "tok-u1": [] }, catalogue: {} });
+  await syncAll(deps(provider));
+
+  expect(await prisma.userArtist.count({ where: { userId: "u1" } })).toBe(20);
+  expect(await prisma.artist.count()).toBe(20);
+  expect(calls.releases).toHaveLength(20);
+  const run = await prisma.syncRun.findFirstOrThrow({ where: { userId: "u1" }, orderBy: { startedAt: "desc" } });
+  expect(run.error).toMatch(/followed artists dropped from 20 to 0/);
+});
+
+test("a followed-artists list under half the stored follows is not applied", async () => {
+  await userWithSpotify("u1");
+  await syncUser("u1", deps(fakeProvider({ follows: { "tok-u1": many(20) }, catalogue: {} }).provider));
+  await syncUser("u1", deps(fakeProvider({ follows: { "tok-u1": many(9) }, catalogue: {} }).provider));
+  expect(await prisma.userArtist.count({ where: { userId: "u1" } })).toBe(20);
+});
+
+test("a normal unfollow in a big library is still applied", async () => {
+  await userWithSpotify("u1");
+  await syncUser("u1", deps(fakeProvider({ follows: { "tok-u1": many(20) }, catalogue: {} }).provider));
+  await syncUser("u1", deps(fakeProvider({ follows: { "tok-u1": many(12) }, catalogue: {} }).provider));
+  expect(await prisma.userArtist.count({ where: { userId: "u1" } })).toBe(12);
+});
+
+test("a server error on the followed-artists call syncs the stored follows instead of failing the user", async () => {
+  await userWithSpotify("u1");
+  await syncUser("u1", deps(fakeProvider({ follows: { "tok-u1": [A, B] }, catalogue: {} }).provider));
+  await prisma.artist.updateMany({ data: { lastSyncedAt: new Date("2026-01-01T00:00:00Z") } });
+
+  const { provider, calls } = fakeProvider({ follows: {}, catalogue: { A: [rel("r1")] } });
+  const failing: MusicProvider = {
+    ...provider,
+    getFollowedArtists: async () => {
+      throw new ProviderHttpError(502, "https://api.spotify.com/v1/me/following");
+    },
+  };
+  expect(await syncUser("u1", deps(failing))).toEqual({ newReleases: 1 });
+  expect(calls.releases.sort()).toEqual(["tok-u1:A", "tok-u1:B"]);
+  expect(await prisma.userArtist.count({ where: { userId: "u1" } })).toBe(2);
+  const run = await prisma.syncRun.findFirstOrThrow({ where: { userId: "u1" }, orderBy: { startedAt: "desc" } });
+  expect(run.error).toMatch(/could not fetch followed artists.*502/);
+});
+
 test("only newArtistsPerRun never-synced artists are fetched per run, shared across users; known ones always", async () => {
   await userWithSpotify("u1");
   await userWithSpotify("u2");
@@ -535,4 +593,59 @@ test("a quiet artist whose weekly check was missed is checked on the next run", 
   await syncedArtist("OLD", new Date(now.getTime() - 9 * 24 * 60 * 60 * 1000), "2024-05-01");
   await syncUser("u1", deps(provider, { now: () => now }));
   expect(calls.releases).toEqual(["tok-u1:OLD"]);
+});
+
+const HOUR = 3600_000;
+const followedIds = async (userId: string) =>
+  (await prisma.userArtist.findMany({ where: { userId }, include: { artist: true } })).map((l) => l.artist.providerId).sort();
+
+test("an empty followed-artists list keeps the user's follows, artists and releases, and is noted on the run", async () => {
+  await userWithSpotify("u1");
+  const t0 = new Date("2026-12-10T05:00:00Z");
+  await syncUser("u1", deps(fakeProvider({ follows: { "tok-u1": [A, B] }, catalogue: { A: [rel("r1")] } }).provider, { now: () => t0 }));
+  await prisma.artist.updateMany({ data: { createdAt: new Date(Date.now() - 2 * HOUR) } });
+  await prisma.release.updateMany({ data: { firstSeenAt: new Date(Date.now() - 2 * HOUR) } });
+  const t1 = new Date(t0.getTime() + 24 * HOUR);
+  await syncUser("u1", deps(fakeProvider({ follows: { "tok-u1": [] }, catalogue: {} }).provider, { now: () => t1 }));
+  expect(await followedIds("u1")).toEqual(["A", "B"]);
+  expect(await prisma.artist.count()).toBe(2);
+  expect(await prisma.release.count()).toBe(1);
+  const run = await prisma.syncRun.findFirstOrThrow({ where: { userId: "u1" }, orderBy: { startedAt: "desc" } });
+  expect(run.error).toMatch(/spotify: followed artists dropped from 2 to 0/);
+});
+
+test("a followed list less than half as long keeps the old follows and still adds new ones", async () => {
+  await userWithSpotify("u1");
+  const t0 = new Date("2026-12-10T05:00:00Z");
+  await syncUser("u1", deps(fakeProvider({ follows: { "tok-u1": artists(12) }, catalogue: {} }).provider, { now: () => t0 }));
+  const C = { providerId: "C", name: "Artist C" };
+  const short = [...artists(12).slice(0, 4), C];
+  await syncUser("u1", deps(fakeProvider({ follows: { "tok-u1": short }, catalogue: {} }).provider, { now: () => new Date(t0.getTime() + HOUR) }));
+  expect(await followedIds("u1")).toEqual([...artists(12).map((a) => a.providerId), "C"].sort());
+});
+
+test("a drop seen again on a sync 12 or more hours later is applied", async () => {
+  await userWithSpotify("u1");
+  const t0 = new Date("2026-12-10T05:00:00Z");
+  const at = (h: number) => ({ now: () => new Date(t0.getTime() + h * HOUR) });
+  await syncUser("u1", deps(fakeProvider({ follows: { "tok-u1": [A, B] }, catalogue: {} }).provider, at(0)));
+  const empty = fakeProvider({ follows: { "tok-u1": [] }, catalogue: {} }).provider;
+  await syncUser("u1", deps(empty, at(24)));
+  await syncUser("u1", deps(empty, at(30))); // too soon: still held
+  expect(await followedIds("u1")).toEqual(["A", "B"]);
+  await syncUser("u1", deps(empty, at(36)));
+  expect(await followedIds("u1")).toEqual([]);
+});
+
+test("a normal followed list in between restarts the wait for a drop", async () => {
+  await userWithSpotify("u1");
+  const t0 = new Date("2026-12-10T05:00:00Z");
+  const at = (h: number) => ({ now: () => new Date(t0.getTime() + h * HOUR) });
+  const full = fakeProvider({ follows: { "tok-u1": [A, B] }, catalogue: {} }).provider;
+  const empty = fakeProvider({ follows: { "tok-u1": [] }, catalogue: {} }).provider;
+  await syncUser("u1", deps(full, at(0)));
+  await syncUser("u1", deps(empty, at(24)));
+  await syncUser("u1", deps(full, at(30)));
+  await syncUser("u1", deps(empty, at(48))); // a new drop, first seen now
+  expect(await followedIds("u1")).toEqual(["A", "B"]);
 });

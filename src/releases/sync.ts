@@ -96,12 +96,37 @@ async function dueArtists<T extends { id: string; lastSyncedAt: Date | null }>(a
   );
 }
 
-/** Makes the user's followed-artist links for one provider match `artistIds` exactly. */
-async function replaceFollows(userId: string, provider: ProviderName, artistIds: string[]) {
-  await prisma.userArtist.deleteMany({ where: { userId, artist: { provider }, artistId: { notIn: artistIds } } });
+/** How long a suspicious drop in followed artists must persist before it is applied: until the next daily run. */
+const FOLLOWS_DROP_CONFIRM_MS = 12 * 60 * 60 * 1000;
+
+/**
+ * Makes the user's followed-artist links for one provider match `artistIds`. A list that suddenly comes back
+ * empty or less than half as long (a provider glitch once wiped every Spotify follow, and with them the artists
+ * and releases) only adds new follows: removals wait until a sync 12+ hours later sees the same drop.
+ * Returns a warning when removals were held back.
+ */
+async function replaceFollows(userId: string, provider: ProviderName, artistIds: string[], now: Date): Promise<string | null> {
+  const before = await prisma.userArtist.count({ where: { userId, artist: { provider } } });
+  const dropped = before > 0 && (artistIds.length === 0 || (before >= 10 && artistIds.length * 2 < before));
+  const where = { userId, providerId: provider };
+  let held: string | null = null;
+  if (!dropped) {
+    await prisma.account.updateMany({ where: { ...where, followsDropSince: { not: null } }, data: { followsDropSince: null } });
+  } else {
+    const account = await prisma.account.findFirst({ where, select: { followsDropSince: true } });
+    const since = account?.followsDropSince;
+    if (!since) await prisma.account.updateMany({ where, data: { followsDropSince: now } });
+    if (!since || now.getTime() - since.getTime() < FOLLOWS_DROP_CONFIRM_MS) {
+      held = `${provider}: followed artists dropped from ${before} to ${artistIds.length}; kept the old follows until a sync 12+ hours later sees the same`;
+    } else {
+      await prisma.account.updateMany({ where, data: { followsDropSince: null } });
+    }
+  }
+  if (!held) await prisma.userArtist.deleteMany({ where: { userId, artist: { provider }, artistId: { notIn: artistIds } } });
   if (artistIds.length) {
     await prisma.userArtist.createMany({ data: artistIds.map((artistId) => ({ userId, artistId })), skipDuplicates: true });
   }
+  return held;
 }
 
 /** Fetches one artist's releases, stores the new ones and credits the artist on known ones. Returns how many were created. */
@@ -174,6 +199,8 @@ async function syncArtist(
 
 const isAuthError = (err: unknown) => err instanceof ProviderHttpError && err.status === 401;
 const isNotFound = (err: unknown) => err instanceof ProviderHttpError && err.status === 404;
+/** fetchWithRetry already retried it: the provider is having trouble, not the request. */
+const isServerError = (err: unknown) => err instanceof ProviderHttpError && err.status >= 500;
 /** fetchWithRetry only lets a 429 through once waiting won't help (quota used up, or a long Retry-After). */
 const isRateLimited = (err: unknown) => err instanceof ProviderHttpError && err.status === 429;
 
@@ -244,7 +271,7 @@ async function syncAccount(
     return changed;
   };
 
-  let followed: NormalizedArtist[];
+  let followed: NormalizedArtist[] | null;
   try {
     followed = await provider.getFollowedArtists(token);
   } catch (err) {
@@ -252,19 +279,38 @@ async function syncAccount(
       await hitLimit(err as ProviderHttpError, "followed artists");
       return 0;
     }
-    if (!isAuthError(err)) throw err;
-    if (!(await refreshToken())) return markReconnect(err);
-    try {
-      followed = await provider.getFollowedArtists(token);
-    } catch (err2) {
-      if (isAuthError(err2)) return markReconnect(err2);
-      throw err2;
+    if (isServerError(err)) {
+      followed = null;
+      const msg = `${p}: could not fetch followed artists, checked the stored ones instead: ${(err as Error).message}`;
+      warnings.push(msg);
+      console.warn(`[sync] ${msg}`);
+    } else {
+      if (!isAuthError(err)) throw err;
+      if (!(await refreshToken())) return markReconnect(err);
+      try {
+        followed = await provider.getFollowedArtists(token);
+      } catch (err2) {
+        if (isAuthError(err2)) return markReconnect(err2);
+        throw err2;
+      }
     }
   }
-  const artists = await upsertArtists(p, followed);
-  await replaceFollows(userId, p, artists.map((a) => a.id));
-
   const now = deps.now();
+  const storedFollows = () => prisma.artist.findMany({ where: { provider: p, followers: { some: { userId } } } });
+  let artists;
+  if (!followed) {
+    artists = await storedFollows();
+  } else {
+    artists = await upsertArtists(p, followed);
+    const held = await replaceFollows(userId, p, artists.map((a) => a.id), now);
+    if (held) {
+      // The kept follows still get their releases checked, like any other sync.
+      warnings.push(held);
+      console.warn(`[sync] ${held}`);
+      artists = await storedFollows();
+    }
+  }
+
   const due = await dueArtists(artists, now);
   const never = artists.filter((a) => !a.lastSyncedAt);
   const budget = state.newLeft.get(p) ?? provider.newArtistsPerRun ?? Infinity;

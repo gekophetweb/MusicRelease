@@ -177,6 +177,9 @@ model Account {
   /// Consecutive failed token refreshes; needsReconnect is only set after several over 12+ hours
   tokenFailures         Int       @default(0)
   tokenFailedSince      DateTime?
+  /// When the sync first saw this provider's followed-artist list shrink suspiciously (empty, or under half).
+  /// The old follows are kept until a sync 12+ hours later sees the same drop; a normal list clears it.
+  followsDropSince      DateTime?
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt
 
